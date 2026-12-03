@@ -83,6 +83,8 @@ export async function apiCreateBooking(params: {
   startTimeMs: number;
   endTimeMs: number;
   deductCoin: number;
+  /** 조회에 쓴 휴대폰 뒤 8자리 — 서버가 예약자(대표/추가 인원) 식별에 사용 */
+  phoneDigits8?: string;
 }): Promise<{
   ok: boolean;
   bookingId: string;

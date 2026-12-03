@@ -184,6 +184,8 @@ export default function App() {
   const [showReservationDoneModal, setShowReservationDoneModal] = useState(false);
   const [reservationPhone, setReservationPhone] = useState("");
   const [matchedMembership, setMatchedMembership] = useState<MatchedMembership | null>(null);
+  // 조회에 쓴 휴대폰 뒤 8자리 — 예약 시 서버가 대표/추가 인원을 가려 예약자로 기록(12-03)
+  const [matchedPhone8, setMatchedPhone8] = useState("");
   const [membershipLookupError, setMembershipLookupError] = useState("");
   const [isMembershipLookingUp, setIsMembershipLookingUp] = useState(false);
   const [isReservationSubmitting, setIsReservationSubmitting] = useState(false);
@@ -751,6 +753,7 @@ export default function App() {
       }
 
       setMatchedMembership(membership);
+      setMatchedPhone8(reservationPhone);
       setShowReservationModal(false);
       setShowReservationConfirmModal(true);
     } catch (error) {
@@ -808,6 +811,7 @@ export default function App() {
         startTimeMs: startMs,
         endTimeMs: endMs,
         deductCoin,
+        phoneDigits8: matchedPhone8 || undefined,
       });
       if (!bookingResult.ok) {
         setReservationSubmitError("예약을 처리할 수 없습니다. 다시 시도해 주세요.");
