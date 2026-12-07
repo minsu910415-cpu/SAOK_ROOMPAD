@@ -14,9 +14,18 @@ import * as Device from "expo-device";
 import * as Updates from "expo-updates";
 import { apiReportEvent, type RoompadEventKind } from "./roompadApi";
 import { readPowerInfo } from "./batteryBackgroundTask";
+import { getExitReasons, isDefaultHome } from "./modules/roompad-device";
 
 const ALIVE_KEY = "@saok_roompad/alive";
 const PENDING_ERROR_KEY = "@saok_roompad/pendingError";
+/** 마지막으로 보고한 안드로이드 종료 기록 시각(중복 보고 방지) */
+const EXIT_REASON_TS_KEY = "@saok_roompad/exitReasonTs";
+const EXIT_REASON_LOOKBACK_MS = 7 * 24 * 3600 * 1000;
+/** 야간 OTA 적용 시각대(현지 시각 3시대) — 홈 앱이라 현장 재시작 없이 업데이트 반영 */
+const NIGHTLY_UPDATE_HOUR = 3;
+const NIGHTLY_CHECK_INTERVAL_MS = 20 * 60 * 1000;
+/** 관리자 메뉴에서 설정 화면으로 나가는 것은 '화면 이탈' 경고에서 제외 */
+const ADMIN_LEAVE_WINDOW_MS = 15 * 60 * 1000;
 const ALIVE_INTERVAL_MS = 60 * 1000;
 /** 시작 직후(권한 설정 화면 등)로 잠깐 나가는 것은 이탈로 보지 않음 */
 const BACKGROUND_GRACE_AFTER_START_MS = 60 * 1000;
@@ -31,6 +40,9 @@ type AliveRecord = {
 type ErrorRecord = { message: string; stack: string; isFatal: boolean; at: number };
 
 let aliveTimer: ReturnType<typeof setInterval> | null = null;
+let nightlyTimer: ReturnType<typeof setInterval> | null = null;
+let nightlyDoneYmd = "";
+let adminLeaveUntil = 0;
 let appStateSub: { remove: () => void } | null = null;
 let startedAt = 0;
 let monitoring = false;
@@ -141,14 +153,58 @@ export function installRoompadErrorHandler() {
   });
 }
 
+/** 관리자 메뉴에서 태블릿 설정 등을 열기 직전에 호출 — 이어지는 화면 이탈을 정상으로 기록 */
+export function markAdminLeave() {
+  adminLeaveUntil = Date.now() + ADMIN_LEAVE_WINDOW_MS;
+}
+
+/** 안드로이드가 남긴 최근 종료 기록 중 아직 보고하지 않은 것을 보고 */
+const reportExitReasons = async () => {
+  try {
+    const raw = await AsyncStorage.getItem(EXIT_REASON_TS_KEY);
+    const since = Math.max(Number(raw) || 0, Date.now() - EXIT_REASON_LOOKBACK_MS);
+    const list = (await getExitReasons(10)).filter((x) => x.timestamp > since).slice(0, 10);
+    if (!list.length) return;
+    const sent = await safeReport("EXIT_REASON", { exitReasons: list });
+    if (sent) {
+      const maxTs = Math.max(...list.map((x) => x.timestamp));
+      await AsyncStorage.setItem(EXIT_REASON_TS_KEY, String(maxTs));
+    }
+  } catch (e) {
+    console.warn("[roompad][monitor] exit reasons failed:", e);
+  }
+};
+
+/** 새벽 3시대에 받아 둔 OTA 업데이트가 있으면 적용(앱 재로드). 하루 1회. */
+const maybeApplyNightlyUpdate = async () => {
+  try {
+    if (__DEV__ || !Updates.isEnabled) return;
+    const now = new Date();
+    const ymd = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+    if (now.getHours() !== NIGHTLY_UPDATE_HOUR || nightlyDoneYmd === ymd) return;
+    nightlyDoneYmd = ymd;
+    const check = await Updates.checkForUpdateAsync();
+    if (!check.isAvailable) return;
+    const fetched = await Updates.fetchUpdateAsync();
+    if (!fetched.isNew) return;
+    // 재로드는 정상 동작 → 다음 시작 때 '비정상 종료'로 오인하지 않도록 기록
+    await writeAlive("reload");
+    await Updates.reloadAsync();
+  } catch (e) {
+    console.warn("[roompad][monitor] nightly update failed:", e);
+  }
+};
+
 const onAppStateChange = (next: AppStateStatus) => {
   if (!monitoring) return;
   if (next === "background") {
     void writeAlive("background");
     if (Date.now() - startedAt >= BACKGROUND_GRACE_AFTER_START_MS) {
-      void safeReport("APP_BACKGROUND", { occurredAtMs: Date.now() });
+      const adminInitiated = Date.now() < adminLeaveUntil;
+      void safeReport("APP_BACKGROUND", { occurredAtMs: Date.now(), adminInitiated });
     }
   } else if (next === "active") {
+    adminLeaveUntil = 0;
     void writeAlive("active");
     void safeReport("APP_FOREGROUND", { occurredAtMs: Date.now() });
   }
@@ -184,7 +240,8 @@ export async function startRoompadMonitoring() {
       // 화면에 떠 있던 상태에서 기록이 끊김 → 네이티브 오류·강제 종료·전원 꺼짐(방전) 중 하나
       await safeReport("UNCLEAN_EXIT", last);
     }
-    await safeReport("APP_START", last);
+    await safeReport("APP_START", { ...last, isDefaultHome: isDefaultHome() });
+    await reportExitReasons();
   }
   // 위 비동기 처리 중 중지됐으면 타이머를 걸지 않음
   if (!monitoring) return;
@@ -196,6 +253,7 @@ export async function startRoompadMonitoring() {
     void writeAlive(currentState());
   }, ALIVE_INTERVAL_MS);
   appStateSub = AppState.addEventListener("change", onAppStateChange);
+  nightlyTimer = setInterval(() => void maybeApplyNightlyUpdate(), NIGHTLY_CHECK_INTERVAL_MS);
 }
 
 /**
@@ -206,6 +264,10 @@ export async function stopRoompadMonitoring(clearAlive = false) {
   if (aliveTimer) {
     clearInterval(aliveTimer);
     aliveTimer = null;
+  }
+  if (nightlyTimer) {
+    clearInterval(nightlyTimer);
+    nightlyTimer = null;
   }
   appStateSub?.remove();
   appStateSub = null;

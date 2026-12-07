@@ -1,0 +1,7 @@
+{
+  "name": "roompad-device",
+  "version": "0.1.0",
+  "private": true,
+  "description": "룸패드 기기 정보(안드로이드 종료 사유·기본 홈 앱 여부) — 로컬 Expo 모듈",
+  "main": "index.ts"
+}

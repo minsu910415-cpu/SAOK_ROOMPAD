@@ -131,7 +131,8 @@ export type RoompadEventKind =
   | "APP_BACKGROUND"
   | "APP_FOREGROUND"
   | "JS_ERROR"
-  | "UNCLEAN_EXIT";
+  | "UNCLEAN_EXIT"
+  | "EXIT_REASON";
 
 /** 앱 이벤트(시작·화면 이탈·오류·비정상 종료 감지) 보고 — 꺼진 원인 추적용(12-07). */
 export async function apiReportEvent(
@@ -142,6 +143,14 @@ export async function apiReportEvent(
   const token = explicitToken ?? deviceToken;
   if (!token) return { ok: false };
   return callFn<{ ok: boolean }>("roompadReportEvent")({ deviceToken: token, kind, ...data });
+}
+
+/**
+ * 관리 코드 확인(12-07, 홈 앱 전환) — 설정·연결 해지·태블릿 설정 진입 잠금.
+ * code 없이 호출하면 지점에 코드가 설정돼 있는지만 확인한다(configured:false 면 잠금 없음).
+ */
+export async function apiVerifyAdminCode(code = ""): Promise<{ ok: boolean; configured: boolean }> {
+  return callFn<{ ok: boolean; configured: boolean }>("roompadVerifyAdminCode")({ deviceToken, code });
 }
 
 /** 룸패드 자가 연결 해제 + 세션 폐기. */

@@ -8,7 +8,8 @@ import {
   registerBatteryBackgroundReporting,
   unregisterBatteryBackgroundReporting,
 } from "./batteryBackgroundTask";
-import { startRoompadMonitoring, stopRoompadMonitoring } from "./roompadMonitor";
+import { markAdminLeave, startRoompadMonitoring, stopRoompadMonitoring } from "./roompadMonitor";
+import { isDefaultHome } from "./modules/roompad-device";
 import {
   apiValidatePin,
   apiLookupMembership,
@@ -16,6 +17,7 @@ import {
   apiUpdateBattery,
   apiDisconnect,
   apiGetRoomState,
+  apiVerifyAdminCode,
   setRoompadDeviceToken,
 } from "./roompadApi";
 import {
@@ -46,7 +48,9 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  BackHandler,
   Easing,
+  Linking,
   Modal,
   Platform,
   Pressable,
@@ -63,6 +67,14 @@ type Reservation = { id: string; start: string; end: string; roomNumber: string 
 type DeviceBinding = { roomId: string; workspaceId: string; pinId: string };
 
 const pinCount = 6;
+const ADMIN_CODE_LENGTH = 6;
+/** 안드로이드 설정 화면 인텐트(홈 앱 전환 후 관리자 탈출 경로) */
+const ANDROID_SETTINGS_INTENT = {
+  wifi: "android.settings.WIFI_SETTINGS",
+  home: "android.settings.HOME_SETTINGS",
+  all: "android.settings.SETTINGS",
+} as const;
+const NETWORK_ERROR_CODES = new Set(["functions/unavailable", "functions/internal", "functions/deadline-exceeded", "unknown"]);
 const DASHBOARD_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const TIMELINE_SLOT_ROW_HEIGHT = 60;
 const DEFAULT_USER_BRIGHTNESS = 0.85;
@@ -177,6 +189,13 @@ export default function App() {
   const [now, setNow] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [showSettings, setShowSettings] = useState(false);
+  /** 관리 코드(설정·연결 해지·태블릿 설정 잠금, 12-07) */
+  const [showAdminCodeModal, setShowAdminCodeModal] = useState(false);
+  const [adminCode, setAdminCode] = useState("");
+  const [adminCodeError, setAdminCodeError] = useState("");
+  const [adminCodeBusy, setAdminCodeBusy] = useState(false);
+  const [adminNetworkFailed, setAdminNetworkFailed] = useState(false);
+  const [defaultHomeStatus, setDefaultHomeStatus] = useState<boolean | null>(null);
   const [showDisconnectConfirmModal, setShowDisconnectConfirmModal] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState("");
@@ -265,6 +284,7 @@ export default function App() {
       setNow(current);
       setSelectedDate(new Date(current));
       setShowSettings(false);
+      setShowAdminCodeModal(false);
       setShowReservationModal(false);
       setShowReservationConfirmModal(false);
       setShowReservationDoneModal(false);
@@ -377,6 +397,13 @@ export default function App() {
     return () => {
       isMounted = false;
     };
+  }, []);
+
+  // 홈 앱으로 쓰일 때 뒤로 가기 버튼으로 앱이 뒤로 숨지 않게(모달은 각자 닫힘 처리)
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => true);
+    return () => sub.remove();
   }, []);
 
   useEffect(() => {
@@ -513,8 +540,93 @@ export default function App() {
     }
   };
 
+  // ── 관리자 메뉴(홈 앱 전환, 12-07) ──
+  /** 태블릿 설정 화면 열기 — 이어지는 화면 이탈은 '관리자 조작'으로 기록 */
+  const openTabletSettings = async (action: string) => {
+    if (Platform.OS !== "android") return;
+    markAdminLeave();
+    try {
+      await Linking.sendIntent(action);
+    } catch {
+      try {
+        await Linking.sendIntent(ANDROID_SETTINGS_INTENT.all);
+      } catch (error) {
+        console.error("[roompad][admin] open settings failed:", error);
+        Alert.alert("설정 화면을 열 수 없습니다.");
+      }
+    }
+  };
+
+  const openSettingsUnlocked = () => {
+    setShowAdminCodeModal(false);
+    setDefaultHomeStatus(isDefaultHome());
+    setShowSettings(true);
+  };
+
+  /** 설정 버튼 — 지점에 관리 코드가 있으면 코드 확인 후 진입 */
+  const handleSettingsPress = async () => {
+    if (adminCodeBusy) return;
+    setAdminCodeBusy(true);
+    try {
+      const res = await apiVerifyAdminCode("");
+      if (!res.configured) {
+        openSettingsUnlocked();
+        return;
+      }
+      setAdminCode("");
+      setAdminCodeError("");
+      setAdminNetworkFailed(false);
+      setShowAdminCodeModal(true);
+    } catch (error) {
+      console.error("[roompad][admin] status check failed:", getFirebaseErrorCode(error), error);
+      setAdminCode("");
+      setAdminNetworkFailed(true);
+      setAdminCodeError("네트워크에 연결할 수 없어 관리 코드를 확인할 수 없습니다.");
+      setShowAdminCodeModal(true);
+    } finally {
+      setAdminCodeBusy(false);
+    }
+  };
+
+  const submitAdminCode = async (code: string) => {
+    setAdminCodeBusy(true);
+    setAdminCodeError("");
+    try {
+      const res = await apiVerifyAdminCode(code);
+      setAdminCode("");
+      if (res.ok) {
+        openSettingsUnlocked();
+      } else {
+        setAdminCodeError("관리 코드를 입력해 주세요.");
+      }
+    } catch (error) {
+      const errCode = getFirebaseErrorCode(error);
+      setAdminCode("");
+      if (NETWORK_ERROR_CODES.has(errCode)) {
+        setAdminNetworkFailed(true);
+        setAdminCodeError("네트워크에 연결할 수 없어 관리 코드를 확인할 수 없습니다.");
+      } else {
+        setAdminCodeError(error instanceof Error && error.message ? error.message : "관리 코드를 확인할 수 없습니다.");
+      }
+    } finally {
+      setAdminCodeBusy(false);
+    }
+  };
+
+  const onAdminCodeKey = (label: string) => {
+    if (adminCodeBusy) return;
+    if (label === "⌫") {
+      setAdminCode((prev) => prev.slice(0, -1));
+      return;
+    }
+    const next = (adminCode + label).slice(0, ADMIN_CODE_LENGTH);
+    setAdminCode(next);
+    if (next.length === ADMIN_CODE_LENGTH) void submitAdminCode(next);
+  };
+
   const resetLocalDeviceState = () => {
     setShowSettings(false);
+    setShowAdminCodeModal(false);
     setShowDisconnectConfirmModal(false);
     setShowReservationModal(false);
     setShowReservationConfirmModal(false);
@@ -1158,6 +1270,17 @@ export default function App() {
           </View>
           <Text style={styles.helpText}>PIN 코드는 관리자로부터 받으실 수 있습니다.</Text>
           {pinError ? <Text style={styles.pinErrorText}>{pinError}</Text> : null}
+          {Platform.OS === "android" ? (
+            <View style={styles.activationToolsRow}>
+              <Pressable onPress={() => void openTabletSettings(ANDROID_SETTINGS_INTENT.wifi)}>
+                <Text style={styles.activationToolText}>와이파이 설정</Text>
+              </Pressable>
+              <Text style={styles.activationToolDivider}>|</Text>
+              <Pressable onPress={() => void openTabletSettings(ANDROID_SETTINGS_INTENT.home)}>
+                <Text style={styles.activationToolText}>홈 앱 설정</Text>
+              </Pressable>
+            </View>
+          ) : null}
         </View>
         {sleepOverlay}
       </SafeAreaView>
@@ -1200,7 +1323,7 @@ export default function App() {
   return (
     <SafeAreaView style={styles.safeArea} onTouchStart={handleUserInteraction}>
       <StatusBar hidden style="dark" />
-      <Pressable style={styles.settingsButton} onPress={() => setShowSettings(true)}>
+      <Pressable style={styles.settingsButton} onPress={() => void handleSettingsPress()}>
         <View style={styles.iconBox}>
           <Text style={styles.settingsIcon}>⚙</Text>
         </View>
@@ -1440,6 +1563,33 @@ export default function App() {
                 </View>
               </View>
 
+              {Platform.OS === "android" ? (
+                <>
+                  <Text style={styles.modalSectionTitle}>태블릿 관리</Text>
+                  <Text style={styles.settingsHintText}>
+                    {defaultHomeStatus === true
+                      ? "✅ 룸패드가 기본 홈 앱입니다. 앱이 꺼지거나 홈 버튼을 눌러도 자동으로 다시 켜집니다."
+                      : defaultHomeStatus === false
+                        ? "⚠️ 룸패드가 기본 홈 앱이 아닙니다. '홈 앱 변경'에서 'SAOK 룸패드'를 선택해 주세요."
+                        : "홈 앱 설정 상태를 확인할 수 없습니다."}
+                  </Text>
+                  <View style={styles.adminToolsRow}>
+                    <Pressable style={styles.adminToolButton} onPress={() => void openTabletSettings(ANDROID_SETTINGS_INTENT.wifi)}>
+                      <Text style={styles.adminToolButtonText}>와이파이 설정</Text>
+                    </Pressable>
+                    <Pressable style={styles.adminToolButton} onPress={() => void openTabletSettings(ANDROID_SETTINGS_INTENT.all)}>
+                      <Text style={styles.adminToolButtonText}>태블릿 설정</Text>
+                    </Pressable>
+                    <Pressable style={styles.adminToolButton} onPress={() => void openTabletSettings(ANDROID_SETTINGS_INTENT.home)}>
+                      <Text style={styles.adminToolButtonText}>홈 앱 변경</Text>
+                    </Pressable>
+                  </View>
+                  <Text style={styles.settingsHintText}>
+                    설정을 마친 뒤 홈 버튼을 누르면 룸패드로 돌아옵니다. 다른 앱을 쓰려면 '홈 앱 변경'에서 기본 홈 앱을 바꿔 주세요.
+                  </Text>
+                </>
+              ) : null}
+
               <Pressable style={styles.disconnectButton} onPress={handleDisconnectPress}>
                 <Text style={styles.disconnectButtonText}>기기 연결 해지</Text>
               </Pressable>
@@ -1453,6 +1603,69 @@ export default function App() {
                 </Pressable>
               </View>
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={showAdminCodeModal}
+        animationType="fade"
+        transparent
+        onRequestClose={() => setShowAdminCodeModal(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.adminCodeCard}>
+            <View style={[styles.modalHeader, { alignSelf: "stretch" }]}>
+              <Text style={styles.adminCodeTitle}>관리 코드 입력</Text>
+              <Pressable onPress={() => setShowAdminCodeModal(false)}>
+                <View style={styles.iconBox}>
+                  <Text style={styles.closeButton}>✕</Text>
+                </View>
+              </Pressable>
+            </View>
+            <Text style={styles.settingsHintText}>룸패드 설정은 관리자만 열 수 있습니다.</Text>
+            <View style={styles.pinRow}>
+              {Array.from({ length: ADMIN_CODE_LENGTH }).map((_, index) => (
+                <View key={`admin-code-${index}`} style={styles.pinBox}>
+                  <Text style={styles.pinValue}>{adminCode[index] ? "●" : ""}</Text>
+                </View>
+              ))}
+            </View>
+            <View style={styles.adminKeypad}>
+              {[
+                ["1", "2", "3"],
+                ["4", "5", "6"],
+                ["7", "8", "9"],
+                ["", "0", "⌫"],
+              ].map((row, rowIndex) => (
+                <View key={`admin-row-${rowIndex}`} style={styles.keypadRow}>
+                  {row.map((label, colIndex) =>
+                    label ? (
+                      <Pressable
+                        key={`admin-${rowIndex}-${colIndex}-${label}`}
+                        style={styles.keyButton}
+                        disabled={adminCodeBusy}
+                        onPress={() => onAdminCodeKey(label)}
+                      >
+                        <Text style={styles.keyLabel}>{label}</Text>
+                      </Pressable>
+                    ) : (
+                      <View key={`admin-${rowIndex}-${colIndex}-empty`} style={styles.keyButtonPlaceholder} />
+                    )
+                  )}
+                </View>
+              ))}
+            </View>
+            {adminCodeBusy ? <ActivityIndicator color="#F27059" style={{ marginTop: 8 }} /> : null}
+            {adminCodeError ? <Text style={styles.pinErrorText}>{adminCodeError}</Text> : null}
+            {adminNetworkFailed && Platform.OS === "android" ? (
+              <Pressable
+                style={[styles.adminToolButton, { marginTop: 12, alignSelf: "stretch" }]}
+                onPress={() => void openTabletSettings(ANDROID_SETTINGS_INTENT.wifi)}
+              >
+                <Text style={styles.adminToolButtonText}>와이파이 설정 열기</Text>
+              </Pressable>
+            ) : null}
           </View>
         </View>
       </Modal>
@@ -2203,6 +2416,33 @@ const styles = StyleSheet.create({
   },
   disconnectButtonText: { fontSize: 22, color: "#d74757", fontWeight: "700" },
   disconnectHelpText: { textAlign: "center", color: "#a6adb7", fontSize: 16 },
+  adminToolsRow: { flexDirection: "row", gap: 10 },
+  adminToolButton: {
+    flex: 1,
+    minHeight: 52,
+    borderWidth: 1,
+    borderColor: "#d9dde3",
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#f5f7f9",
+    paddingHorizontal: 8,
+  },
+  adminToolButtonText: { fontSize: 18, color: "#2B3A55", fontWeight: "700" },
+  adminCodeCard: {
+    width: "46%",
+    maxWidth: 520,
+    backgroundColor: "#ffffff",
+    borderRadius: 20,
+    padding: 24,
+    alignItems: "center",
+    gap: 6,
+  },
+  adminCodeTitle: { fontSize: 26, fontWeight: "800", color: "#2B3A55", flex: 1 },
+  adminKeypad: { width: "100%", gap: 8, marginTop: 12 },
+  activationToolsRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 14 },
+  activationToolText: { fontSize: 16, color: "#8e949d", textDecorationLine: "underline" },
+  activationToolDivider: { fontSize: 16, color: "#d0d4da" },
   disconnectConfirmCard: {
     width: "72%",
     maxWidth: 720,
