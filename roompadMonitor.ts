@@ -1,0 +1,213 @@
+/**
+ * 룸패드 꺼짐 원인 추적(12-07) — 앱이 홈 화면으로 나가거나 꺼지는 현상 진단용.
+ *
+ * 1) JS 오류: 전역 오류 핸들러가 오류를 저장소에 먼저 남기고(앱이 죽어도 보존) 서버로 보고.
+ * 2) 화면 이탈: 앱이 백그라운드로 가면 즉시 APP_BACKGROUND 보고(홈 버튼·다른 앱·화면 꺼짐).
+ * 3) 비정상 종료: 1분마다 '살아 있음'(시각·앱 상태·배터리)을 저장. 다시 켜질 때 마지막 기록이
+ *    '화면에 떠 있던 상태'였다면 그 상태에서 프로세스가 죽은 것 → UNCLEAN_EXIT 보고
+ *    (네이티브 오류·시스템 강제 종료·전원 꺼짐/방전 — 마지막 배터리로 방전 여부 판단).
+ */
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { AppState, type AppStateStatus } from "react-native";
+import * as Battery from "expo-battery";
+import * as Device from "expo-device";
+import * as Updates from "expo-updates";
+import { apiReportEvent, type RoompadEventKind } from "./roompadApi";
+import { readPowerInfo } from "./batteryBackgroundTask";
+
+const ALIVE_KEY = "@saok_roompad/alive";
+const PENDING_ERROR_KEY = "@saok_roompad/pendingError";
+const ALIVE_INTERVAL_MS = 60 * 1000;
+/** 시작 직후(권한 설정 화면 등)로 잠깐 나가는 것은 이탈로 보지 않음 */
+const BACKGROUND_GRACE_AFTER_START_MS = 60 * 1000;
+
+type AliveRecord = {
+  at: number;
+  appState: string;
+  batteryLevel: number | null;
+  batteryState: string | null;
+};
+
+type ErrorRecord = { message: string; stack: string; isFatal: boolean; at: number };
+
+let aliveTimer: ReturnType<typeof setInterval> | null = null;
+let appStateSub: { remove: () => void } | null = null;
+let startedAt = 0;
+let monitoring = false;
+let handlerInstalled = false;
+/** 이전 실행 흔적 확인·APP_START 보고는 프로세스당 1회(재연결로 대시보드에 다시 들어와도 중복 X) */
+let bootReported = false;
+
+const appInfo = () => ({
+  appVersion: Updates.runtimeVersion ?? null,
+  runtimeVersion: Updates.runtimeVersion ?? null,
+  updateId: Updates.updateId ?? null,
+  deviceModel: Device.modelName ?? null,
+  osVersion: Device.osVersion ?? null,
+});
+
+const safeReport = async (kind: RoompadEventKind, data: Record<string, unknown> = {}) => {
+  try {
+    const res = await apiReportEvent(kind, { ...data, appInfo: appInfo() });
+    return !!res?.ok;
+  } catch (e) {
+    console.warn("[roompad][monitor] report failed:", kind, e);
+    return false;
+  }
+};
+
+const withTimeout = <T,>(p: Promise<T>, ms: number) =>
+  Promise.race([p, new Promise<null>((resolve) => setTimeout(() => resolve(null), ms))]);
+
+const readBatteryLevelSafe = async (): Promise<number | null> => {
+  try {
+    const level = await Battery.getBatteryLevelAsync();
+    return level != null && level >= 0 && level <= 1 ? level : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeAlive = async (appState: string) => {
+  try {
+    const [level, power] = await Promise.all([readBatteryLevelSafe(), readPowerInfo()]);
+    const rec: AliveRecord = {
+      at: Date.now(),
+      appState,
+      batteryLevel: level,
+      batteryState: power.batteryState,
+    };
+    await AsyncStorage.setItem(ALIVE_KEY, JSON.stringify(rec));
+    return rec;
+  } catch {
+    return null;
+  }
+};
+
+const readJson = async <T,>(key: string): Promise<T | null> => {
+  try {
+    const raw = await AsyncStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+};
+
+/** 앱 시작 시 1회(index.ts) — 이후 발생하는 JS 오류를 잡는다. */
+export function installRoompadErrorHandler() {
+  if (handlerInstalled) return;
+  const EU = (globalThis as unknown as {
+    ErrorUtils?: {
+      getGlobalHandler: () => (error: unknown, isFatal?: boolean) => void;
+      setGlobalHandler: (h: (error: unknown, isFatal?: boolean) => void) => void;
+    };
+  }).ErrorUtils;
+  if (!EU) return;
+  handlerInstalled = true;
+  const prev = EU.getGlobalHandler();
+  EU.setGlobalHandler((error: unknown, isFatal?: boolean) => {
+    const err = error as { message?: unknown; stack?: unknown } | undefined;
+    const rec: ErrorRecord = {
+      message: String(err?.message ?? error).slice(0, 500),
+      stack: String(err?.stack ?? "").slice(0, 2000),
+      isFatal: !!isFatal,
+      at: Date.now(),
+    };
+    const callPrev = () => {
+      try {
+        prev?.(error, isFatal);
+      } catch {
+        /* noop */
+      }
+    };
+    if (!isFatal) {
+      void safeReport("JS_ERROR", { ...rec, occurredAtMs: rec.at });
+      callPrev();
+      return;
+    }
+    // 치명 오류: 저장소에 먼저 남기고(다음 실행 때 재보고) 짧게 전송 시도 후 기본 처리(앱 종료)
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      callPrev();
+    };
+    AsyncStorage.setItem(PENDING_ERROR_KEY, JSON.stringify(rec))
+      .then(() => withTimeout(safeReport("JS_ERROR", { ...rec, occurredAtMs: rec.at }), 1500))
+      .then((sent) => (sent ? AsyncStorage.removeItem(PENDING_ERROR_KEY) : undefined))
+      .catch(() => undefined)
+      .finally(finish);
+    setTimeout(finish, 2500);
+  });
+}
+
+const onAppStateChange = (next: AppStateStatus) => {
+  if (!monitoring) return;
+  if (next === "background") {
+    void writeAlive("background");
+    if (Date.now() - startedAt >= BACKGROUND_GRACE_AFTER_START_MS) {
+      void safeReport("APP_BACKGROUND", { occurredAtMs: Date.now() });
+    }
+  } else if (next === "active") {
+    void writeAlive("active");
+    void safeReport("APP_FOREGROUND", { occurredAtMs: Date.now() });
+  }
+};
+
+/**
+ * 대시보드(기기 연결 상태)에 들어오면 시작.
+ * 이전 실행의 흔적(미전송 오류·비정상 종료)을 먼저 보고하고, 살아 있음 기록을 시작한다.
+ */
+export async function startRoompadMonitoring() {
+  if (monitoring) return;
+  monitoring = true;
+  startedAt = Date.now();
+
+  if (!bootReported) {
+    bootReported = true;
+    const [prevAlive, pendingError] = await Promise.all([
+      readJson<AliveRecord>(ALIVE_KEY),
+      readJson<ErrorRecord>(PENDING_ERROR_KEY),
+    ]);
+    const last = {
+      lastAliveAtMs: prevAlive?.at ?? null,
+      lastAppState: prevAlive?.appState ?? null,
+      lastBatteryLevel: prevAlive?.batteryLevel ?? null,
+      lastBatteryState: prevAlive?.batteryState ?? null,
+    };
+
+    if (pendingError) {
+      // 지난번 앱이 JS 오류로 종료됨(그때 전송 못 함) → 지금 보고
+      const sent = await safeReport("JS_ERROR", { ...pendingError, occurredAtMs: pendingError.at, ...last });
+      if (sent) await AsyncStorage.removeItem(PENDING_ERROR_KEY).catch(() => undefined);
+    } else if (prevAlive && prevAlive.appState === "active") {
+      // 화면에 떠 있던 상태에서 기록이 끊김 → 네이티브 오류·강제 종료·전원 꺼짐(방전) 중 하나
+      await safeReport("UNCLEAN_EXIT", last);
+    }
+    await safeReport("APP_START", last);
+  }
+  // 위 비동기 처리 중 중지됐으면 타이머를 걸지 않음
+  if (!monitoring) return;
+
+  const currentState = () => (AppState.currentState === "active" ? "active" : String(AppState.currentState));
+  await writeAlive(currentState());
+  if (!monitoring) return;
+  aliveTimer = setInterval(() => {
+    void writeAlive(currentState());
+  }, ALIVE_INTERVAL_MS);
+  appStateSub = AppState.addEventListener("change", onAppStateChange);
+}
+
+/**
+ * 모니터링 중지. clearAlive=true 는 정상적인 연결 해제·세션 만료(다음 시작 때 비정상 종료로 오인하지 않게).
+ */
+export async function stopRoompadMonitoring(clearAlive = false) {
+  monitoring = false;
+  if (aliveTimer) {
+    clearInterval(aliveTimer);
+    aliveTimer = null;
+  }
+  appStateSub?.remove();
+  appStateSub = null;
+  if (clearAlive) await AsyncStorage.removeItem(ALIVE_KEY).catch(() => undefined);
+}

@@ -110,12 +110,38 @@ export async function apiCreateBooking(params: {
  */
 export async function apiUpdateBattery(
   batteryLevel: number,
-  explicitToken?: string
+  explicitToken?: string,
+  extra?: {
+    /** CHARGING | UNPLUGGED | FULL | UNKNOWN */
+    batteryState?: string;
+    lowPowerMode?: boolean;
+    /** foreground(앱 화면) | background(백그라운드 태스크) */
+    source?: "foreground" | "background";
+  }
 ): Promise<{ ok: boolean }> {
   return callFn<{ ok: boolean }>("roompadUpdateBattery")({
     deviceToken: explicitToken ?? deviceToken,
     batteryLevel,
+    ...(extra ?? {}),
   });
+}
+
+export type RoompadEventKind =
+  | "APP_START"
+  | "APP_BACKGROUND"
+  | "APP_FOREGROUND"
+  | "JS_ERROR"
+  | "UNCLEAN_EXIT";
+
+/** 앱 이벤트(시작·화면 이탈·오류·비정상 종료 감지) 보고 — 꺼진 원인 추적용(12-07). */
+export async function apiReportEvent(
+  kind: RoompadEventKind,
+  data: Record<string, unknown> = {},
+  explicitToken?: string
+): Promise<{ ok: boolean }> {
+  const token = explicitToken ?? deviceToken;
+  if (!token) return { ok: false };
+  return callFn<{ ok: boolean }>("roompadReportEvent")({ deviceToken: token, kind, ...data });
 }
 
 /** 룸패드 자가 연결 해제 + 세션 폐기. */

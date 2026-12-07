@@ -42,12 +42,41 @@ const readBatteryLevel = async (): Promise<number | null> => {
   return null;
 };
 
+/** 충전 상태·절전 모드(배터리 레벨과 함께 보고 — 방전으로 꺼졌는지 판단용, 12-07) */
+export type RoompadPowerInfo = {
+  batteryState: "CHARGING" | "UNPLUGGED" | "FULL" | "UNKNOWN";
+  lowPowerMode: boolean | undefined;
+};
+
+export const readPowerInfo = async (): Promise<RoompadPowerInfo> => {
+  try {
+    const ps = await Battery.getPowerStateAsync();
+    const s = ps.batteryState;
+    const batteryState =
+      s === Battery.BatteryState.CHARGING
+        ? "CHARGING"
+        : s === Battery.BatteryState.UNPLUGGED
+          ? "UNPLUGGED"
+          : s === Battery.BatteryState.FULL
+            ? "FULL"
+            : "UNKNOWN";
+    return {
+      batteryState,
+      lowPowerMode: typeof ps.lowPowerMode === "boolean" ? ps.lowPowerMode : undefined,
+    };
+  } catch {
+    return { batteryState: "UNKNOWN", lowPowerMode: undefined };
+  }
+};
+
 /**
  * 배터리 레벨을 서버(roompadUpdateBattery)로 보고한다.
  * 미인증 태블릿은 shared_spaces를 직접 쓸 수 없으므로 기기 세션 토큰으로 콜러블을 호출한다.
  * 백그라운드(헤드리스) 컨텍스트에서도 동작하도록 토큰을 AsyncStorage에서 읽어 명시 전달한다.
  */
-export async function reportBatteryLevel(): Promise<boolean> {
+export async function reportBatteryLevel(
+  source: "foreground" | "background" = "foreground"
+): Promise<boolean> {
   try {
     const level = await readBatteryLevel();
     if (level == null) {
@@ -61,7 +90,8 @@ export async function reportBatteryLevel(): Promise<boolean> {
       return false;
     }
 
-    await apiUpdateBattery(level, deviceToken);
+    const power = await readPowerInfo();
+    await apiUpdateBattery(level, deviceToken, { ...power, source });
 
     console.log("[roompad][battery] Reported level:", Math.round(level * 100) + "%");
     return true;
@@ -79,7 +109,7 @@ async function runBatteryBackgroundTask(): Promise<BackgroundFetch.BackgroundFet
       return BackgroundFetch.BackgroundFetchResult.NoData;
     }
 
-    const reported = await reportBatteryLevel();
+    const reported = await reportBatteryLevel("background");
     return reported
       ? BackgroundFetch.BackgroundFetchResult.NewData
       : BackgroundFetch.BackgroundFetchResult.Failed;

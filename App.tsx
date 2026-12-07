@@ -8,6 +8,7 @@ import {
   registerBatteryBackgroundReporting,
   unregisterBatteryBackgroundReporting,
 } from "./batteryBackgroundTask";
+import { startRoompadMonitoring, stopRoompadMonitoring } from "./roompadMonitor";
 import {
   apiValidatePin,
   apiLookupMembership,
@@ -381,13 +382,17 @@ export default function App() {
   useEffect(() => {
     if (!boundRoomId || screenMode !== "dashboard") {
       void unregisterBatteryBackgroundReporting();
+      void stopRoompadMonitoring();
       return;
     }
 
     void registerBatteryBackgroundReporting(boundRoomId);
+    // 꺼짐 원인 추적: 오류·화면 이탈·비정상 종료 보고 (roompadMonitor.ts)
+    void startRoompadMonitoring();
 
     return () => {
       void unregisterBatteryBackgroundReporting();
+      void stopRoompadMonitoring();
     };
   }, [boundRoomId, screenMode]);
 
@@ -465,6 +470,8 @@ export default function App() {
   };
 
   const clearDeviceAuth = async () => {
+    // 정상 연결 해제 → 다음 실행 때 '비정상 종료'로 오인하지 않도록 살아 있음 기록도 삭제
+    await stopRoompadMonitoring(true);
     await AsyncStorage.multiRemove([STORAGE_ROOM_ID_KEY, STORAGE_WORKSPACE_ID_KEY, STORAGE_DEVICE_TOKEN_KEY]);
   };
 
