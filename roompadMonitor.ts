@@ -21,9 +21,14 @@ const PENDING_ERROR_KEY = "@saok_roompad/pendingError";
 /** 마지막으로 보고한 안드로이드 종료 기록 시각(중복 보고 방지) */
 const EXIT_REASON_TS_KEY = "@saok_roompad/exitReasonTs";
 const EXIT_REASON_LOOKBACK_MS = 7 * 24 * 3600 * 1000;
-/** 야간 OTA 적용 시각대(현지 시각 3시대) — 홈 앱이라 현장 재시작 없이 업데이트 반영 */
-const NIGHTLY_UPDATE_HOUR = 3;
-const NIGHTLY_CHECK_INTERVAL_MS = 20 * 60 * 1000;
+/**
+ * 새벽 자동 새로고침(현지 시각 4시대, 하루 1회) — 오래 켜 둘수록 쌓이는 메모리 부담을 비우고(12-09 꺼짐 대응),
+ * 받아 둔 OTA 업데이트도 이때 적용 → 현장 재시작 없이 반영.
+ */
+const NIGHTLY_REFRESH_HOUR = 4;
+const NIGHTLY_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+/** 새로고침한 날짜(JS 재로드 뒤에도 기억해야 같은 시간대에 반복 재로드하지 않음) */
+const NIGHTLY_DONE_KEY = "@saok_roompad/nightlyRefreshYmd";
 /** 관리자 메뉴에서 설정 화면으로 나가는 것은 '화면 이탈' 경고에서 제외 */
 const ADMIN_LEAVE_WINDOW_MS = 15 * 60 * 1000;
 const ALIVE_INTERVAL_MS = 60 * 1000;
@@ -41,7 +46,6 @@ type ErrorRecord = { message: string; stack: string; isFatal: boolean; at: numbe
 
 let aliveTimer: ReturnType<typeof setInterval> | null = null;
 let nightlyTimer: ReturnType<typeof setInterval> | null = null;
-let nightlyDoneYmd = "";
 let adminLeaveUntil = 0;
 let appStateSub: { remove: () => void } | null = null;
 let startedAt = 0;
@@ -175,23 +179,30 @@ const reportExitReasons = async () => {
   }
 };
 
-/** 새벽 3시대에 받아 둔 OTA 업데이트가 있으면 적용(앱 재로드). 하루 1회. */
-const maybeApplyNightlyUpdate = async () => {
+/**
+ * 새벽 4시대 하루 1회: 새 OTA가 있으면 받아 두고, 업데이트 유무와 관계없이 앱(JS)을 새로고침한다.
+ * - 메모리 정리 목적(키오스크 앱 일일 재시작). 몇 초 안에 같은 화면으로 돌아옴.
+ * - 다음 시작의 APP_START 에 lastAppState="reload" 로 남아 리포트에서 '자동 새로고침'으로 구분된다.
+ */
+const maybeNightlyRefresh = async () => {
   try {
     if (__DEV__ || !Updates.isEnabled) return;
     const now = new Date();
+    if (now.getHours() !== NIGHTLY_REFRESH_HOUR) return;
     const ymd = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
-    if (now.getHours() !== NIGHTLY_UPDATE_HOUR || nightlyDoneYmd === ymd) return;
-    nightlyDoneYmd = ymd;
-    const check = await Updates.checkForUpdateAsync();
-    if (!check.isAvailable) return;
-    const fetched = await Updates.fetchUpdateAsync();
-    if (!fetched.isNew) return;
+    if ((await AsyncStorage.getItem(NIGHTLY_DONE_KEY)) === ymd) return;
+    await AsyncStorage.setItem(NIGHTLY_DONE_KEY, ymd);
+    try {
+      const check = await Updates.checkForUpdateAsync();
+      if (check.isAvailable) await Updates.fetchUpdateAsync();
+    } catch (e) {
+      console.warn("[roompad][monitor] nightly update check failed:", e);
+    }
     // 재로드는 정상 동작 → 다음 시작 때 '비정상 종료'로 오인하지 않도록 기록
     await writeAlive("reload");
     await Updates.reloadAsync();
   } catch (e) {
-    console.warn("[roompad][monitor] nightly update failed:", e);
+    console.warn("[roompad][monitor] nightly refresh failed:", e);
   }
 };
 
@@ -253,7 +264,7 @@ export async function startRoompadMonitoring() {
     void writeAlive(currentState());
   }, ALIVE_INTERVAL_MS);
   appStateSub = AppState.addEventListener("change", onAppStateChange);
-  nightlyTimer = setInterval(() => void maybeApplyNightlyUpdate(), NIGHTLY_CHECK_INTERVAL_MS);
+  nightlyTimer = setInterval(() => void maybeNightlyRefresh(), NIGHTLY_CHECK_INTERVAL_MS);
 }
 
 /**

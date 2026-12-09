@@ -245,9 +245,22 @@ export default function App() {
     [now]
   );
 
+  // 시계·현재 예약 판정은 '분' 단위만 쓰므로 매 분 0초에 맞춰 갱신(12-09).
+  // 예전엔 1초마다 화면 전체를 다시 계산(하루 8.6만 번) → 장시간 켜 둘 때 부담으로 꺼짐 의심.
   useEffect(() => {
-    const timer = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const msToNextMinute = () => {
+      const d = new Date();
+      return 60000 - (d.getSeconds() * 1000 + d.getMilliseconds()) + 50;
+    };
+    const tick = () => {
+      setNow(new Date());
+      timer = setTimeout(tick, msToNextMinute());
+    };
+    timer = setTimeout(tick, msToNextMinute());
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
