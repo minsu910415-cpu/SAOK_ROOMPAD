@@ -2062,8 +2062,8 @@ export default function App() {
               </View>
             </View>
             <Text style={styles.doneTitle}>예약이 완료되었습니다.</Text>
-            <Text style={styles.doneSubtitle}>{roomDisplayName}의 문이 열렸습니다.</Text>
-            <Text style={styles.doneSubtitle}>바로 이용해 주세요.</Text>
+            <Text style={styles.doneSubtitle}>{roomDisplayName} 예약이 확정되었습니다.</Text>
+            <Text style={styles.doneSubtitle}>예약한 시간에 이용해 주세요.</Text>
 
             <Pressable
               style={styles.doneConfirmButton}
