@@ -160,15 +160,24 @@ export async function apiDisconnect(): Promise<{ ok: boolean }> {
   return res;
 }
 
-/** 룸 상태 + 예약현황(표시/중복체크용). 폴링 시 세션이 자동 갱신된다. */
-export async function apiGetRoomState(): Promise<{
+export type RoompadRoomState = {
   is_roompad_active: boolean;
   room: RoompadRoomInfo;
-  bookings: RoompadBooking[];
-}> {
-  return callFn<{
-    is_roompad_active: boolean;
-    room: RoompadRoomInfo;
-    bookings: RoompadBooking[];
-  }>("roompadGetRoomState")({ deviceToken });
+  /** unchanged=true면 생략됨(이전 목록 유지) */
+  bookings?: RoompadBooking[];
+  /** 서버 예약 변경 표시값 — 다음 폴링에 knownRev로 보내면 변경 없을 때 예약 조회를 생략 */
+  rev?: number;
+  unchanged?: boolean;
+};
+
+/**
+ * 룸 상태 + 예약현황(표시/중복체크용). 폴링 시 세션이 자동 갱신된다.
+ * [비용 12-21] dayStartMs(보고 있는 날 0시)를 보내면 그날 예약만, knownRev가 서버 값과 같으면 예약 없이 응답.
+ */
+export async function apiGetRoomState(params: { dayStartMs?: number; knownRev?: number } = {}): Promise<RoompadRoomState> {
+  return callFn<RoompadRoomState>("roompadGetRoomState")({
+    deviceToken,
+    ...(params.dayStartMs ? { dayStartMs: params.dayStartMs } : {}),
+    ...(params.knownRev ? { knownRev: params.knownRev } : {}),
+  });
 }

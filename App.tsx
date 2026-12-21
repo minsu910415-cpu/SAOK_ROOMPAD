@@ -76,6 +76,14 @@ const ANDROID_SETTINGS_INTENT = {
 } as const;
 const NETWORK_ERROR_CODES = new Set(["functions/unavailable", "functions/internal", "functions/deadline-exceeded", "unknown"]);
 const DASHBOARD_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+/**
+ * [비용 12-21] 룸 상태 폴링 간격 — 12초마다 예약 전체를 읽어 Firestore 읽기 비용이 급증했던 문제 대응.
+ * 낮 30초 · 야간(설정의 야간 시간대) 3분. 이 기기에서 만든 예약은 즉시 다시 불러온다.
+ * 서버가 '변경 없음'을 알려 주면 예약을 다시 받지 않되, 5분마다는 전체를 다시 받는다(안전장치).
+ */
+const ROOM_STATE_POLL_DAY_MS = 30 * 1000;
+const ROOM_STATE_POLL_NIGHT_MS = 3 * 60 * 1000;
+const ROOM_STATE_FULL_REFRESH_MS = 5 * 60 * 1000;
 const TIMELINE_SLOT_ROW_HEIGHT = 60;
 const DEFAULT_USER_BRIGHTNESS = 0.85;
 const SLEEP_MODE_BRIGHTNESS = 0.05;
@@ -188,6 +196,8 @@ export default function App() {
   const [screenMode, setScreenMode] = useState<ScreenMode>("initialLoading");
   const [now, setNow] = useState(new Date());
   const [selectedDate, setSelectedDate] = useState(new Date());
+  /** 올리면 룸 상태를 즉시 다시 불러온다(이 기기에서 예약 생성 직후 등) */
+  const [roomStateRefreshKey, setRoomStateRefreshKey] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   /** 관리 코드(설정·연결 해지·태블릿 설정 잠금, 12-07) */
   const [showAdminCodeModal, setShowAdminCodeModal] = useState(false);
@@ -224,6 +234,11 @@ export default function App() {
   const [wakeUpEnabled, setWakeUpEnabled] = useState(true);
   const [nightStartTime, setNightStartTime] = useState("22:00");
   const [nightEndTime, setNightEndTime] = useState("07:00");
+  /** 폴링 간격 판단용(폴링 effect를 야간 설정 변경마다 다시 시작하지 않도록 ref로 참조) */
+  const nightRangeRef = useRef({ start: "22:00", end: "07:00" });
+  useEffect(() => {
+    nightRangeRef.current = { start: nightStartTime, end: nightEndTime };
+  }, [nightStartTime, nightEndTime]);
   const [nightTimePickerTarget, setNightTimePickerTarget] = useState<"start" | "end" | null>(null);
   const [reservationTimePickerTarget, setReservationTimePickerTarget] = useState<"start" | "end" | null>(
     null
@@ -701,11 +716,27 @@ export default function App() {
     }
     adminDisconnectHandledRef.current = false;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    // 서버 예약 변경 표시값 — 같으면 서버가 예약 조회를 생략한다(이 effect가 다시 시작되면 초기화 → 전체 수신)
+    let knownRev = 0;
+    let lastFullAt = 0;
+    const dayStart = new Date(selectedDate);
+    dayStart.setHours(0, 0, 0, 0);
+    const dayStartMs = dayStart.getTime();
+
+    const isNightNow = () => {
+      const start = toMinutes(nightRangeRef.current.start);
+      const end = toMinutes(nightRangeRef.current.end);
+      const d = new Date();
+      const m = d.getHours() * 60 + d.getMinutes();
+      return start <= end ? m >= start && m < end : m >= start || m < end;
+    };
 
     const poll = async () => {
       if (cancelled) return;
       try {
-        const state = await apiGetRoomState();
+        const useRev = knownRev > 0 && Date.now() - lastFullAt < ROOM_STATE_FULL_REFRESH_MS;
+        const state = await apiGetRoomState({ dayStartMs, knownRev: useRev ? knownRev : undefined });
         if (cancelled) return;
 
         if (state.room) {
@@ -713,27 +744,31 @@ export default function App() {
           setSharedSpacePricing(mapSharedSpacePricing(state.room));
         }
 
-        const roomBookings: Reservation[] = (state.bookings || [])
-          .map((b) => {
-            const startDate = new Date(b.startMs);
-            const endDate = new Date(b.endMs);
-            if (!isSameLocalDate(startDate, selectedDate)) return null;
-            return {
-              id: b.id,
-              start: toHHMM(startDate),
-              end: toHHMM(endDate),
-              // 예약자 룸번호(없거나 "-"면 회사명, 둘 다 없으면 "예약")
-              roomNumber: (() => {
-                const rn = String(b.room_number || "").trim();
-                if (rn && rn !== "-") return rn;
-                const cn = String(b.company_name || "").trim();
-                return cn && cn !== "-" ? cn : "예약";
-              })(),
-            } as Reservation;
-          })
-          .filter((item): item is Reservation => Boolean(item))
-          .sort((a, b) => toMinutes(a.start) - toMinutes(b.start));
-        setReservations(roomBookings);
+        if (!state.unchanged) {
+          knownRev = Number(state.rev) || 0;
+          lastFullAt = Date.now();
+          const roomBookings: Reservation[] = (state.bookings || [])
+            .map((b) => {
+              const startDate = new Date(b.startMs);
+              const endDate = new Date(b.endMs);
+              if (!isSameLocalDate(startDate, selectedDate)) return null;
+              return {
+                id: b.id,
+                start: toHHMM(startDate),
+                end: toHHMM(endDate),
+                // 예약자 룸번호(없거나 "-"면 회사명, 둘 다 없으면 "예약")
+                roomNumber: (() => {
+                  const rn = String(b.room_number || "").trim();
+                  if (rn && rn !== "-") return rn;
+                  const cn = String(b.company_name || "").trim();
+                  return cn && cn !== "-" ? cn : "예약";
+                })(),
+              } as Reservation;
+            })
+            .filter((item): item is Reservation => Boolean(item))
+            .sort((a, b) => toMinutes(a.start) - toMinutes(b.start));
+          setReservations(roomBookings);
+        }
 
         if (
           state.is_roompad_active === false &&
@@ -780,15 +815,18 @@ export default function App() {
       }
     };
 
-    void poll();
-    const intervalId = setInterval(() => {
-      void poll();
-    }, 12000);
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        void poll().then(scheduleNext);
+      }, isNightNow() ? ROOM_STATE_POLL_NIGHT_MS : ROOM_STATE_POLL_DAY_MS);
+    };
+    void poll().then(scheduleNext);
     return () => {
       cancelled = true;
-      clearInterval(intervalId);
+      if (timer) clearTimeout(timer);
     };
-  }, [boundRoomId, screenMode, isDisconnecting, selectedDate]);
+  }, [boundRoomId, screenMode, isDisconnecting, selectedDate, roomStateRefreshKey]);
 
   const onPinNumberPress = (digit: string) => {
     if (pin.length >= pinCount || isPinSubmitting) return;
@@ -953,6 +991,8 @@ export default function App() {
       setShowReservationConfirmModal(false);
       setShowReservationDoneModal(true);
       resetReservationFlow();
+      // 방금 만든 예약을 바로 타임테이블에 반영(다음 폴링까지 기다리지 않음)
+      setRoomStateRefreshKey((k) => k + 1);
     } catch (error) {
       const code = getFirebaseErrorCode(error);
       const message =
