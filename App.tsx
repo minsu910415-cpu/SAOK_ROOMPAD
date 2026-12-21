@@ -78,12 +78,16 @@ const NETWORK_ERROR_CODES = new Set(["functions/unavailable", "functions/interna
 const DASHBOARD_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 /**
  * [비용 12-21] 룸 상태 폴링 간격 — 12초마다 예약 전체를 읽어 Firestore 읽기 비용이 급증했던 문제 대응.
- * 낮 30초 · 야간(설정의 야간 시간대) 3분. 이 기기에서 만든 예약은 즉시 다시 불러온다.
- * 서버가 '변경 없음'을 알려 주면 예약을 다시 받지 않되, 5분마다는 전체를 다시 받는다(안전장치).
+ * 낮 1분 · 야간(설정의 야간 시간대) 3분. 대신 1분 이상 쉬었다가 화면을 처음 만지면·절전에서 깨면·
+ * 예약이 겹침으로 거절되면·이 기기에서 예약하면 즉시 다시 불러온다 → 쓰는 순간엔 항상 최신.
+ * 서버가 '변경 없음'을 알려 주면 예약을 다시 받지 않되, 10분마다는 전체를 다시 받는다(안전장치).
  */
-const ROOM_STATE_POLL_DAY_MS = 30 * 1000;
+const ROOM_STATE_POLL_DAY_MS = 60 * 1000;
 const ROOM_STATE_POLL_NIGHT_MS = 3 * 60 * 1000;
-const ROOM_STATE_FULL_REFRESH_MS = 5 * 60 * 1000;
+const ROOM_STATE_FULL_REFRESH_MS = 10 * 60 * 1000;
+const ROOM_STATE_TOUCH_MIN_GAP_MS = 10 * 1000;
+/** 터치 새로고침은 직전 1분 동안 터치가 없다가 처음 만질 때만(연속 조작 중엔 생략) */
+const ROOM_STATE_TOUCH_IDLE_MS = 60 * 1000;
 const TIMELINE_SLOT_ROW_HEIGHT = 60;
 const DEFAULT_USER_BRIGHTNESS = 0.85;
 const SLEEP_MODE_BRIGHTNESS = 0.05;
@@ -198,6 +202,11 @@ export default function App() {
   const [selectedDate, setSelectedDate] = useState(new Date());
   /** 올리면 룸 상태를 즉시 다시 불러온다(이 기기에서 예약 생성 직후 등) */
   const [roomStateRefreshKey, setRoomStateRefreshKey] = useState(0);
+  /** 지금 바로 룸 상태 다시 불러오기(폴링 effect가 등록). force=true면 '변경 없음' 생략 없이 전체 수신 */
+  const pollRoomStateNowRef = useRef<((force?: boolean) => Promise<void>) | null>(null);
+  const lastRoomStatePollAtRef = useRef(0);
+  const lastUserTouchAtRef = useRef(0);
+  const [isRoomStateRefreshing, setIsRoomStateRefreshing] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   /** 관리 코드(설정·연결 해지·태블릿 설정 잠금, 12-07) */
   const [showAdminCodeModal, setShowAdminCodeModal] = useState(false);
@@ -732,8 +741,17 @@ export default function App() {
       return start <= end ? m >= start && m < end : m >= start || m < end;
     };
 
-    const poll = async () => {
-      if (cancelled) return;
+    let inFlight: Promise<void> | null = null;
+    const poll = (): Promise<void> => {
+      if (cancelled) return Promise.resolve();
+      if (inFlight) return inFlight;
+      inFlight = pollOnce().finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
+    };
+    const pollOnce = async () => {
+      lastRoomStatePollAtRef.current = Date.now();
       try {
         const useRev = knownRev > 0 && Date.now() - lastFullAt < ROOM_STATE_FULL_REFRESH_MS;
         const state = await apiGetRoomState({ dayStartMs, knownRev: useRev ? knownRev : undefined });
@@ -815,15 +833,31 @@ export default function App() {
       }
     };
 
+    // 다음 폴링 예약 — 항상 타이머 하나만 유지(즉시 새로고침과 겹쳐도 체인이 둘로 늘지 않게)
     const scheduleNext = () => {
       if (cancelled) return;
+      if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         void poll().then(scheduleNext);
       }, isNightNow() ? ROOM_STATE_POLL_NIGHT_MS : ROOM_STATE_POLL_DAY_MS);
     };
+
+    // 즉시 새로고침(터치·깨우기·겹침 거절·새로고침 아이콘). force면 '변경 없음' 생략 없이 전체 수신.
+    pollRoomStateNowRef.current = async (force = false) => {
+      if (cancelled) return;
+      if (force) {
+        // 진행 중인 폴링이 있으면 끝난 뒤 전체 수신으로 한 번 더
+        if (inFlight) await inFlight;
+        lastFullAt = 0;
+      }
+      await poll();
+      scheduleNext();
+    };
+
     void poll().then(scheduleNext);
     return () => {
       cancelled = true;
+      pollRoomStateNowRef.current = null;
       if (timer) clearTimeout(timer);
     };
   }, [boundRoomId, screenMode, isDisconnecting, selectedDate, roomStateRefreshKey]);
@@ -1002,6 +1036,8 @@ export default function App() {
       console.error("[roompad][booking] create failed:", code, error);
       // 서버가 failed-precondition으로 던지는 상세 메시지(중복/코인부족)를 우선 노출
       setReservationSubmitError(message || "예약 저장 중 오류가 발생했습니다. 다시 시도해 주세요.");
+      // 다른 곳(앱·웹)에서 방금 잡힌 예약과 겹쳐 거절됐으면 타임테이블을 바로 최신으로
+      if (/겹|이미/.test(message)) void pollRoomStateNowRef.current?.(true);
     } finally {
       setIsReservationSubmitting(false);
     }
@@ -1089,15 +1125,42 @@ export default function App() {
     }, 30000);
   };
 
+  /**
+   * 사람이 화면을 쓰기 시작하면 최신 예약으로.
+   * 직전 1분 동안 터치가 없었을 때의 첫 터치만 새로고침(연속 조작 중 매 터치마다 부르지 않음).
+   * 절전에서 깨울 때는 터치 간격과 상관없이 새로고침. 10초 안에 이미 불러왔으면 생략.
+   */
+  const refreshRoomStateOnTouch = (fromWake = false) => {
+    const nowMs = Date.now();
+    const wasIdle = nowMs - lastUserTouchAtRef.current >= ROOM_STATE_TOUCH_IDLE_MS;
+    lastUserTouchAtRef.current = nowMs;
+    if (!fromWake && !wasIdle) return;
+    if (nowMs - lastRoomStatePollAtRef.current < ROOM_STATE_TOUCH_MIN_GAP_MS) return;
+    void pollRoomStateNowRef.current?.();
+  };
+
+  /** 새로고침 아이콘 — 변경 여부와 상관없이 전체를 다시 받는다 */
+  const handleManualRoomStateRefresh = async () => {
+    if (isRoomStateRefreshing) return;
+    setIsRoomStateRefreshing(true);
+    try {
+      await pollRoomStateNowRef.current?.(true);
+    } finally {
+      setIsRoomStateRefreshing(false);
+    }
+  };
+
   const handleUserInteraction = () => {
     if (isSleepMode) return;
     resetInactivityTimer();
+    refreshRoomStateOnTouch();
   };
 
   const handleWakeUp = () => {
     if (!wakeUpEnabled) return;
     setIsSleepMode(false);
     resetInactivityTimer();
+    refreshRoomStateOnTouch(true);
   };
 
   const handleSettingsSave = async () => {
@@ -1390,7 +1453,21 @@ export default function App() {
                 <Text style={styles.dateNavText}>‹</Text>
               </View>
             </Pressable>
+            {/* 오른쪽 새로고침 버튼만큼 비워 날짜 제목을 가운데에 유지 */}
+            <View style={styles.refreshButtonSpacer} />
             <Text style={styles.dateTitle}>{formatSelectedDate(selectedDate)}</Text>
+            <Pressable
+              style={[styles.dateNavButton, styles.refreshButton]}
+              onPress={() => void handleManualRoomStateRefresh()}
+              accessibilityLabel="예약 현황 새로고침">
+              <View style={styles.iconBox}>
+                {isRoomStateRefreshing ? (
+                  <ActivityIndicator size="small" color="#2B3A55" />
+                ) : (
+                  <Text style={styles.refreshIcon}>↻</Text>
+                )}
+              </View>
+            </Pressable>
             <Pressable style={styles.dateNavButton} onPress={() => changeSelectedDate(1)}>
               <View style={styles.iconBox}>
                 <Text style={styles.dateNavText}>›</Text>
@@ -2202,6 +2279,20 @@ const styles = StyleSheet.create({
     backgroundColor: "#eef1f4",
   },
   dateNavText: {
+    fontSize: 20,
+    color: "#2B3A55",
+    fontWeight: "700",
+    lineHeight: 22,
+    textAlign: "center",
+    includeFontPadding: false,
+  },
+  refreshButton: {
+    marginRight: 8,
+  },
+  refreshButtonSpacer: {
+    width: 56,
+  },
+  refreshIcon: {
     fontSize: 20,
     color: "#2B3A55",
     fontWeight: "700",
