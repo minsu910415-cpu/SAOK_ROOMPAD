@@ -2,7 +2,8 @@
  * 룸패드 꺼짐 원인 추적(12-07) — 앱이 홈 화면으로 나가거나 꺼지는 현상 진단용.
  *
  * 1) JS 오류: 전역 오류 핸들러가 오류를 저장소에 먼저 남기고(앱이 죽어도 보존) 서버로 보고.
- * 2) 화면 이탈: 앱이 백그라운드로 가면 즉시 APP_BACKGROUND 보고(홈 버튼·다른 앱·화면 꺼짐).
+ * 2) 화면 이탈: 앱이 백그라운드로 가서 3초 안에 돌아오지 않으면 APP_BACKGROUND 보고(홈 버튼·다른 앱·화면 꺼짐).
+ *    3초 안에 돌아온 순간 이탈(시스템 창이 잠깐 떴다 사라짐 등)은 경고하지 않고 APP_FOREGROUND 에 기록만 남긴다(12-27).
  * 3) 비정상 종료: 1분마다 '살아 있음'(시각·앱 상태·배터리)을 저장. 다시 켜질 때 마지막 기록이
  *    '화면에 떠 있던 상태'였다면 그 상태에서 프로세스가 죽은 것 → UNCLEAN_EXIT 보고
  *    (네이티브 오류·시스템 강제 종료·전원 꺼짐/방전 — 마지막 배터리로 방전 여부 판단).
@@ -34,6 +35,12 @@ const ADMIN_LEAVE_WINDOW_MS = 15 * 60 * 1000;
 const ALIVE_INTERVAL_MS = 60 * 1000;
 /** 시작 직후(권한 설정 화면 등)로 잠깐 나가는 것은 이탈로 보지 않음 */
 const BACKGROUND_GRACE_AFTER_START_MS = 60 * 1000;
+/**
+ * 이 시간 안에 돌아오는 이탈은 경고하지 않는다(12-27). 더레브 태블릿 3대가 12/26부터 정각마다
+ * 1초 미만으로 화면에서 벗어났다 돌아와 '화면 이탈' 경고가 하루 십여 건씩 쌓였다(앱 동작엔 영향 없음).
+ * 너무 길면 백그라운드에서 앱이 멈춰(안드로이드 캐시 앱 동결) 경고가 늦어지므로 짧게 둔다.
+ */
+const BRIEF_BACKGROUND_MS = 3 * 1000;
 
 type AliveRecord = {
   at: number;
@@ -206,18 +213,50 @@ const maybeNightlyRefresh = async () => {
   }
 };
 
+/** 보고 대기 중인 이탈(3초 안에 돌아오면 취소) */
+let pendingBackgroundTimer: ReturnType<typeof setTimeout> | null = null;
+let backgroundAt = 0;
+let backgroundReported = false;
+
+const clearPendingBackground = () => {
+  if (pendingBackgroundTimer) {
+    clearTimeout(pendingBackgroundTimer);
+    pendingBackgroundTimer = null;
+  }
+};
+
 const onAppStateChange = (next: AppStateStatus) => {
   if (!monitoring) return;
   if (next === "background") {
     void writeAlive("background");
+    if (backgroundAt) return; // 이미 이탈 중
+    backgroundAt = Date.now();
+    backgroundReported = false;
     if (Date.now() - startedAt >= BACKGROUND_GRACE_AFTER_START_MS) {
       const adminInitiated = Date.now() < adminLeaveUntil;
-      void safeReport("APP_BACKGROUND", { occurredAtMs: Date.now(), adminInitiated });
+      const leftAt = backgroundAt;
+      clearPendingBackground();
+      pendingBackgroundTimer = setTimeout(() => {
+        pendingBackgroundTimer = null;
+        if (!monitoring || backgroundAt !== leftAt) return;
+        backgroundReported = true;
+        void safeReport("APP_BACKGROUND", { occurredAtMs: leftAt, adminInitiated });
+      }, BRIEF_BACKGROUND_MS);
     }
   } else if (next === "active") {
     adminLeaveUntil = 0;
     void writeAlive("active");
-    void safeReport("APP_FOREGROUND", { occurredAtMs: Date.now() });
+    if (!backgroundAt) return; // inactive → active 등 이탈 없이 돌아온 경우
+    const awayMs = Date.now() - backgroundAt;
+    const wasReported = backgroundReported;
+    clearPendingBackground();
+    backgroundAt = 0;
+    backgroundReported = false;
+    void safeReport("APP_FOREGROUND", {
+      occurredAtMs: Date.now(),
+      // 경고 없이 넘어간 순간 이탈은 기록으로만 남긴다(원인 추적용)
+      message: wasReported ? `away ${Math.round(awayMs / 1000)}s` : `brief ${awayMs}ms`,
+    });
   }
 };
 
@@ -272,6 +311,9 @@ export async function startRoompadMonitoring() {
  */
 export async function stopRoompadMonitoring(clearAlive = false) {
   monitoring = false;
+  clearPendingBackground();
+  backgroundAt = 0;
+  backgroundReported = false;
   if (aliveTimer) {
     clearInterval(aliveTimer);
     aliveTimer = null;
