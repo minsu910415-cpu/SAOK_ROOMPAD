@@ -21,7 +21,8 @@ const ALIVE_KEY = "@saok_roompad/alive";
 const PENDING_ERROR_KEY = "@saok_roompad/pendingError";
 /** 마지막으로 보고한 안드로이드 종료 기록 시각(중복 보고 방지) */
 const EXIT_REASON_TS_KEY = "@saok_roompad/exitReasonTs";
-const EXIT_REASON_LOOKBACK_MS = 7 * 24 * 3600 * 1000;
+/** 오래 꺼져 있다 다시 켜져도 꺼진 원인을 잃지 않게 30일까지 본다(12/11 스튜디오 10일 꺼짐 원인 유실 대응) */
+const EXIT_REASON_LOOKBACK_MS = 30 * 24 * 3600 * 1000;
 /**
  * 새벽 자동 새로고침(현지 시각 4시대, 하루 1회) — 오래 켜 둘수록 쌓이는 메모리 부담을 비우고(12-09 꺼짐 대응),
  * 받아 둔 OTA 업데이트도 이때 적용 → 현장 재시작 없이 반영.
